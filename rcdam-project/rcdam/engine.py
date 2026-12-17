@@ -1,4 +1,4 @@
-"""RC-DAM engine v7: window-conformal risk + trajectory evaluation + exhaustive joint search.
+"""RC-DAM engine v7: window-conformal risk + trajectory evaluation + joint search.
 
     minimise   Cost(a) = airtime_ratio(a) + w_E * energy_extra(a) + w_D * prio_mult * defer/deadline
     subject to P(deliver by deadline | a) >= 1 - eps      (risk split: eps = alpha_w + eps_d)
@@ -9,18 +9,20 @@ Risk accounting (union bound):
                                      after feedback delay + deferral, length = deadline-aware)
     eps_d   = (1-alpha_split)*eps -> miss budget of the action on the worst-case burst profile
 All levers (MODCOD, power, parity, interleave, duplication, deferral) are searched JOINTLY; the
-cost-ordered search returns the minimum-cost feasible combination in the grid.
-Reported per decision: predicted_p (MC point estimate), lower_bound (Clopper-Pearson MC lower
-limit minus alpha_w), plus infeasibility diagnosis and explicit rule outcome.
+cost-ordered search returns the minimum-cost feasible combination in the grid after an independent
+second confirmation pass with fresh Monte Carlo seeds and Bonferroni Clopper-Pearson bounds.
+Reported per decision: predicted_p (MC point estimate), p_lb_mc (Bonferroni CP lower bound),
+lower_bound (max(0, p_lb_mc - alpha_w)), plus infeasibility diagnosis and explicit rule outcome.
 """
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
+import hashlib
 import itertools
 import numpy as np
 from scipy.stats import beta as _beta
 
 from .optimizer import Action, Decision, FRAME_BITS
-from .trajectory_evaluator import p_deliver_profile_detail
+from .trajectory_evaluator import p_deliver_profile_counts
 from .window_conformal import WindowConformal, OFFSETS_S
 from .infeasibility import diagnose, action_to_dict
 
@@ -38,15 +40,16 @@ class EngineParams:
     w_delay: float = 0.05
     prio_delay_mult: Dict[str, float] = field(default_factory=lambda: {
         "critical": 2.0, "normal": 1.0, "best_effort": 0.5})
-    n_screen: int = 60
+    n_screen: int = 200
     n_confirm_min: int = 300
-    n_confirm_max: int = 3000
+    n_confirm_max: int = 20000
     n_pos: int = 4
     relax_factor: float = 2.0
     max_eps_relaxed: float = 0.25
     hardware_power_cap_db: float = 6.0
     cp_conf: float = 0.95
-    exhaustive: bool = False                  # verification mode: no screening / pruning (slow)
+    screen_conf: float = 0.9999
+    exhaustive: bool = False                  # reference mode: skip pre-screen, evaluate all at n_conf
     classify_infeasible: bool = True          # separate uncertainty-limited from physically infeasible
     by_priority: Dict[str, Dict[str, float]] = field(default_factory=dict)   # per-class burst_s / alpha_split
 
@@ -83,19 +86,83 @@ def cost_breakdown(a: Action, msg, sc, table, p: EngineParams) -> Dict[str, floa
     return dict(airtime_ratio=airtime_ratio, energy_extra=energy_extra, delay_penalty=delay_pen, total=total)
 
 
+def _cp_lower_counts(k: int, n: int, conf: float) -> float:
+    """One-sided Clopper-Pearson lower confidence bound from exact integer counts."""
+    if n <= 0 or k <= 0:
+        return 0.0
+    k = min(int(k), int(n))
+    return float(_beta.ppf(1.0 - conf, k, n - k + 1))
+
+
+def _cp_upper_counts(k: int, n: int, conf: float) -> float:
+    """One-sided Clopper-Pearson upper confidence bound from exact integer counts."""
+    if n <= 0:
+        return 1.0
+    if k >= n:
+        return 1.0
+    k = max(0, int(k))
+    return float(_beta.ppf(conf, k + 1, n - k))
+
+
 def _cp_lower(p_hat: float, n: int, conf: float) -> float:
-    k = int(round(p_hat * n))
-    return 0.0 if k <= 0 else float(_beta.ppf(1.0 - conf, k, n - k + 1))
+    """Backward-compatible wrapper computing CP lower bound from probability estimate."""
+    if n <= 0:
+        return 0.0
+    k = int(np.clip(round(p_hat * n), 0, n))
+    return _cp_lower_counts(k, n, conf)
+
+
+def _derive_seed(*parts: Any) -> int:
+    material = "|".join(str(x) for x in parts).encode("utf-8")
+    return int.from_bytes(hashlib.sha256(material).digest()[:4], "big")
+
+
+def _eval_mc(a: Action, msg, sc, table, p: EngineParams, cur_att_db: float, pk: float,
+             n_mc: int, seed: int) -> Tuple[int, int, int]:
+    """Evaluate exact integer worst-case MC counts with deterministic clean/outage shortcuts."""
+    K = int(np.ceil(msg.size_bits / FRAME_BITS))
+    frames = int(np.ceil(K * (1.0 + a.parity_frac))) * max(1, int(a.dup))
+    fs = FRAME_BITS / (sc.symbol_rate_baud * table.eff[a.modcod])
+    span = max(frames * fs, float(a.interleave_s))
+    if a.defer_s + span + sc.one_way_delay_s > msg.deadline_s:
+        return 0, int(n_mc), 1
+
+    p_clear = float(table.bler([a.modcod], [sc.clear_sky_esn0_db + a.power_db - cur_att_db], use_curves=True)[0])
+    p_burst = float(table.bler([a.modcod], [sc.clear_sky_esn0_db + a.power_db - pk], use_curves=True)[0])
+    if p_clear <= 1e-12 and p_burst <= 1e-12:
+        return int(n_mc), int(n_mc), 1
+    if p_clear > 0.99999 and p_burst > 0.99999:
+        return 0, int(n_mc), 1
+
+    return p_deliver_profile_counts(
+        a, msg_bits=msg.size_bits, deadline_s=msg.deadline_s, table=table,
+        clear_esn0_db=sc.clear_sky_esn0_db, symbol_rate=sc.symbol_rate_baud,
+        rtt_s=sc.rtt_s, one_way_s=sc.one_way_delay_s,
+        base_db=cur_att_db, peak_db=pk, burst_s=p.burst_s,
+        n_pos=p.n_pos, n_mc=n_mc, seed=seed, burst_lo_s=a.defer_s,
+    )
 
 
 def search(ctx, wc: WindowConformal, eps: float, p: EngineParams,
            defers: Optional[Tuple[float, ...]] = None,
-           alpha_w_override: Optional[float] = None) -> Dict[str, Any]:
+           alpha_w_override: Optional[float] = None,
+           nominal_mode: bool = False) -> Dict[str, Any]:
     msg, sc, table = ctx.msg, ctx.sc, ctx.table
     slope = float(ctx.features["slope5"][0]) if ctx.features and "slope5" in ctx.features else None
-    alpha_w = alpha_w_override if alpha_w_override is not None else p.alpha_split * eps
-    eps_d = max(1e-6, (1.0 - p.alpha_split) * eps)
-    n_conf = int(np.clip(np.ceil(3.0 / eps_d), p.n_confirm_min, p.n_confirm_max))
+
+    if nominal_mode:
+        alpha_w_bound = 0.5 if alpha_w_override is None else float(alpha_w_override)
+        alpha_w = 0.0
+        eps_d = max(1e-9, float(eps))
+    else:
+        alpha_w = float(alpha_w_override) if alpha_w_override is not None else p.alpha_split * eps
+        alpha_w_bound = alpha_w
+        eps_d = max(1e-9, (1.0 - p.alpha_split) * eps) if alpha_w_override is None else max(1e-9, eps - alpha_w)
+
+    adj_tail = (1.0 - p.cp_conf) / max(1, p.n_pos)
+    n_req = int(np.ceil(np.log(adj_tail) / np.log1p(-eps_d))) if eps_d < 1.0 else p.n_confirm_min
+    n_conf = int(np.clip(max(n_req, p.n_confirm_min), p.n_confirm_min, p.n_confirm_max))
+
     K = int(np.ceil(msg.size_bits / FRAME_BITS))
     defers = tuple(d for d in (defers if defers is not None else p.defers) if
                    (wc.supports_offsets or d == 0.0) and any(abs(d - o) < 1e-9 for o in OFFSETS_S))
@@ -107,111 +174,141 @@ def search(ctx, wc: WindowConformal, eps: float, p: EngineParams,
         fs = FRAME_BITS / (sc.symbol_rate_baud * table.eff[m])
         for pw, pr, df, il, dp in itertools.product(p.powers, p.parities, defers, p.interleaves, p.dups):
             frames = int(np.ceil(K * (1 + pr))) * dp
-            if frames * fs + df + sc.one_way_delay_s > msg.deadline_s:
+            if max(frames * fs, il) + df + sc.one_way_delay_s > msg.deadline_s:
                 continue
             a = Action(m, pw, pr, df, interleave_s=il, dup=dp)
             cands.append((cost_breakdown(a, msg, sc, table, p)["total"], a))
     cands.sort(key=lambda x: x[0])
 
     peak_cache: Dict[float, float] = {}
-    def peak_for(df):
+    def peak_for(df: float) -> float:
         if df not in peak_cache:
             L = max(0.1, msg.deadline_s - sc.one_way_delay_s - df)
-            peak_cache[df] = wc.bound(ctx.cur_att_db, L, alpha_w, df, slope)
+            peak_cache[df] = wc.bound(ctx.cur_att_db, L, alpha_w_bound, df, slope)
         return peak_cache[df]
 
-    best = None            # (p_hat, -cost, action, n_mc, peak)
-    failed: List[Tuple] = []   # groups that failed badly -> dominance pruning
-    dead = set()               # (modcod, defer) groups that fail even with maximum resources
+    best = None            # (k_sel/n_sel, -cost, action, k_sel, n_sel, n_pos_eff, peak)
     n_eval = 0
-    probed = False
     base_seed = (int(msg.arrival_idx) * 1315423911) % 2**31
-
-    def _kw(a, pk):
-        return dict(msg_bits=msg.size_bits, deadline_s=msg.deadline_s, table=table,
-                    clear_esn0_db=sc.clear_sky_esn0_db, symbol_rate=sc.symbol_rate_baud, rtt_s=sc.rtt_s,
-                    one_way_s=sc.one_way_delay_s, base_db=ctx.cur_att_db, peak_db=pk, burst_s=p.burst_s,
-                    n_pos=p.n_pos, burst_lo_s=a.defer_s)
-
-    def _probe_groups():
-        """Cheap upper-bound probe per (MODCOD, deferral): maximum power/parity/interleave."""
-        nonlocal best, n_eval
-        for m in range(len(table.eff)):
-            fs = FRAME_BITS / (sc.symbol_rate_baud * table.eff[m])
-            for df in defers:
-                pr = max([x for x in p.parities
-                          if int(np.ceil(K * (1 + x))) * fs + df + sc.one_way_delay_s <= msg.deadline_s],
-                         default=None)
-                if pr is None:
-                    continue
-                a = Action(m, max(p.powers), pr, df, interleave_s=max(p.interleaves), dup=1)
-                pk = peak_for(df)
-                n_eval += 1
-                pp, _ = p_deliver_profile_detail(a, n_mc=30, seed=(base_seed + 99991 + m) % 2**31, **_kw(a, pk))
-                c = cost_breakdown(a, msg, sc, table, p)["total"]
-                if best is None or (pp, -c) > (best[0], best[1]):
-                    best = (pp, -c, a, 30, pk)
-                if pp < 0.05:
-                    dead.add((m, df))
+    target_mc = 1.0 - eps_d
 
     for idx, (cost, a) in enumerate(cands):
-        if not p.exhaustive:
-            if not probed and n_eval >= 60:
-                probed = True
-                _probe_groups()
-            if (a.modcod, a.defer_s) in dead:
-                continue
-            if any(f[0] == a.modcod and f[1] == a.defer_s and f[2] == a.interleave_s and f[3] == a.dup
-                   and a.power_db <= f[4] and a.parity_frac <= f[5] for f in failed):
-                continue
         pk = peak_for(a.defer_s)
-        kw = _kw(a, pk)
+        if not np.isfinite(pk):
+            continue
+
         n_eval += 1
         if not p.exhaustive:
-            ps, _ = p_deliver_profile_detail(a, n_mc=p.n_screen, seed=(base_seed + idx) % 2**31, **kw)
-            if best is None or (ps, -cost) > (best[0], best[1]):
-                best = (ps, -cost, a, p.n_screen, pk)
-            if ps < 0.5:
-                failed.append((a.modcod, a.defer_s, a.interleave_s, a.dup, a.power_db, a.parity_frac))
+            ks, ns, _ = _eval_mc(
+                a, msg, sc, table, p, ctx.cur_att_db, pk,
+                n_mc=p.n_screen, seed=_derive_seed(base_seed, "screen", idx),
+            )
+            if _cp_upper_counts(ks, ns, p.screen_conf) < target_mc:
                 continue
-            if ps < 1.0 - eps_d - 0.25:
-                continue
-        ph, n = p_deliver_profile_detail(a, n_mc=n_conf, seed=(base_seed + idx + 7) % 2**31, **kw)
-        if best is None or best[2] is a or (ph, -cost) > (best[0], best[1]):
-            best = (ph, -cost, a, n, pk)
-        if ph >= 1.0 - eps_d:
-            return _pack(True, a, ph, n, pk, alpha_w, eps_d, eps, cost, len(cands), n_eval, p, msg, sc, table)
-    if not probed:
-        _probe_groups()
-    # Best-effort fallback: the most robust MODCOD that fits, with maximum resources.
-    fit = [m for m in range(len(table.eff))
-           if K * FRAME_BITS / (sc.symbol_rate_baud * table.eff[m]) + sc.one_way_delay_s <= msg.deadline_s]
-    if fit:
+
+        k_sel, n_sel, n_pos_sel = _eval_mc(
+            a, msg, sc, table, p, ctx.cur_att_db, pk,
+            n_mc=n_conf, seed=_derive_seed(base_seed, "select", idx),
+        )
+        p_sel = float(k_sel) / float(n_sel)
+        if p_sel > 0.0 and (best is None or (p_sel, -cost) > (best[0], best[1])):
+            best = (p_sel, -cost, a, k_sel, n_sel, n_pos_sel, pk)
+
+        adj_conf_sel = 1.0 - (1.0 - p.cp_conf) / max(1, n_pos_sel)
+        sel_lb = _cp_lower_counts(k_sel, n_sel, adj_conf_sel)
+        if sel_lb < target_mc:
+            continue
+
+        # Independent second confirmation pass with fresh non-overlapping MC seed.
+        n_eval += 1
+        k_conf, n_conf_actual, n_pos_conf = _eval_mc(
+            a, msg, sc, table, p, ctx.cur_att_db, pk,
+            n_mc=n_conf, seed=_derive_seed(base_seed, "confirm", idx, a),
+        )
+        res = _pack(
+            False, a, k_conf, n_conf_actual, n_pos_conf, pk,
+            alpha_w, eps_d, eps, cost, len(cands), n_eval, p, msg, sc, table,
+            nominal_mode=nominal_mode,
+        )
+        if res["lb_meets_requirement"]:
+            res["feasible"] = True
+            return res
+
+    # Best-effort fallback: most robust MODCOD that fits per dup, with maximum resources.
+    # If all candidates have p_hat == 0 under the tail peak_db, rank by delivery probability at
+    # cur_att_db (then lowest MODCOD threshold, then lowest cost) so R1 sends a robust action
+    # instead of tying on 0.0 and falling back to a fragile high-rate MODCOD.
+    best_fb = None  # ((p_r, p_cur, -thr, -c_r), a_r, k_r, n_r, n_pos_r, pk_r, c_r)
+    for dp in sorted(set(p.dups), reverse=True):
+        fit = [m for m in range(len(table.eff))
+               if K * dp * FRAME_BITS / (sc.symbol_rate_baud * table.eff[m]) + sc.one_way_delay_s <= msg.deadline_s]
+        if not fit:
+            continue
         m_r = min(fit, key=lambda m: table.thr[m])
         fs_r = FRAME_BITS / (sc.symbol_rate_baud * table.eff[m_r])
-        pr_r = max([x for x in p.parities if int(np.ceil(K * (1 + x))) * fs_r + sc.one_way_delay_s <= msg.deadline_s],
+        pr_r = max([x for x in p.parities
+                    if int(np.ceil(K * (1 + x))) * dp * fs_r + sc.one_way_delay_s <= msg.deadline_s],
                    default=0.0)
-        a_r = Action(m_r, max(p.powers), pr_r, 0.0, interleave_s=max(p.interleaves), dup=1)
+        il_r = max([x for x in p.interleaves
+                    if max(int(np.ceil(K * (1 + pr_r))) * dp * fs_r, x) + sc.one_way_delay_s <= msg.deadline_s],
+                   default=0.0)
+        a_r = Action(m_r, max(p.powers), pr_r, 0.0, interleave_s=il_r, dup=dp)
         pk_r = peak_for(0.0)
-        p_r, n_r = p_deliver_profile_detail(a_r, n_mc=n_conf, seed=(base_seed + 424242) % 2**31, **_kw(a_r, pk_r))
         c_r = cost_breakdown(a_r, msg, sc, table, p)["total"]
-        if best is None or p_r >= best[0]:
-            best = (p_r, -c_r, a_r, n_r, pk_r)
+        k_cur, n_cur, _ = _eval_mc(
+            a_r, msg, sc, table, p, ctx.cur_att_db, ctx.cur_att_db,
+            n_mc=min(200, n_conf), seed=_derive_seed(base_seed, "fallback_cur", dp),
+        )
+        p_cur = float(k_cur) / float(n_cur)
+        if np.isfinite(pk_r):
+            k_r, n_r, n_pos_r = _eval_mc(
+                a_r, msg, sc, table, p, ctx.cur_att_db, pk_r,
+                n_mc=n_conf, seed=_derive_seed(base_seed, "fallback", dp),
+            )
+            p_r = float(k_r) / float(n_r)
+        else:
+            k_r, n_r, n_pos_r = 0, n_conf, 1
+            p_r = 0.0
+        rank = (p_r, p_cur, -float(table.thr[m_r]), -c_r)
+        if best_fb is None or rank > best_fb[0]:
+            best_fb = (rank, a_r, k_r, n_r, n_pos_r, pk_r, c_r)
+
+    if best_fb is not None:
+        _, a_r, k_r, n_r, n_pos_r, pk_r, c_r = best_fb
+        p_r = float(k_r) / float(n_r)
+        if best is None or p_r > best[0]:
+            best = (p_r, -c_r, a_r, k_r, n_r, n_pos_r, pk_r)
+
     if best is None:
-        return dict(feasible=False, action=None, p_hat=0.0, lower_bound=0.0, n_cand=len(cands),
-                    n_eval=n_eval, alpha_w=alpha_w, eps_d=eps_d, eps=eps, peak_db=peak_for(0.0),
-                    cost=float("inf"))
-    ph, negc, a, n, pk = best
-    return _pack(False, a, ph, n, pk, alpha_w, eps_d, eps, -negc, len(cands), n_eval, p, msg, sc, table)
+        return dict(feasible=False, action=None, p_hat=0.0, k_mc=0, p_lb_mc=0.0, lower_bound=0.0,
+                    n_mc=0, n_pos_eff=1, peak_db=peak_for(0.0), alpha_w=alpha_w, eps_d=eps_d, eps=eps,
+                    cost=float("inf"), cost_breakdown=None, n_cand=len(cands), n_eval=n_eval,
+                    lb_meets_requirement=False)
+
+    _, negc, a, k_best, n_best, n_pos_best, pk = best
+    return _pack(False, a, k_best, n_best, n_pos_best, pk, alpha_w, eps_d, eps, -negc,
+                 len(cands), n_eval, p, msg, sc, table, nominal_mode=nominal_mode)
 
 
-def _pack(feasible, a, p_hat, n, peak, alpha_w, eps_d, eps, cost, n_cand, n_eval, p, msg, sc, table):
-    p_lb_mc = _cp_lower(p_hat, n, p.cp_conf)
+def _pack(feasible, a, k_mc: int, n_mc: int, n_pos_eff: int, peak: float,
+          alpha_w: float, eps_d: float, eps: float, cost: float,
+          n_cand: int, n_eval: int, p: EngineParams, msg, sc, table,
+          nominal_mode: bool = False):
+    adjusted_conf = 1.0 - (1.0 - p.cp_conf) / max(1, n_pos_eff)
+    p_hat = (float(k_mc) / float(n_mc)) if n_mc > 0 else 0.0
+    p_lb_mc = _cp_lower_counts(k_mc, n_mc, adjusted_conf)
+    if not np.isfinite(peak):
+        p_hat = 0.0
+        p_lb_mc = 0.0
     lb = max(0.0, p_lb_mc - alpha_w)
-    return dict(feasible=feasible, action=a, p_hat=float(p_hat), p_lb_mc=p_lb_mc, lower_bound=lb,
-                n_mc=n, peak_db=float(peak), alpha_w=alpha_w, eps_d=eps_d, eps=eps, cost=float(cost),
-                cost_breakdown=cost_breakdown(a, msg, sc, table, p), n_cand=n_cand, n_eval=n_eval,
-                lb_meets_requirement=bool(lb >= 1.0 - eps))
+    req_ok = bool(np.isfinite(peak) and (p_lb_mc >= 1.0 - eps if nominal_mode else lb >= 1.0 - eps))
+    return dict(
+        feasible=feasible, action=a, p_hat=p_hat, k_mc=int(k_mc), n_mc=int(n_mc),
+        n_pos_eff=int(n_pos_eff), p_lb_mc=p_lb_mc, lower_bound=lb,
+        peak_db=float(peak), alpha_w=alpha_w, eps_d=eps_d, eps=eps, cost=float(cost),
+        cost_breakdown=cost_breakdown(a, msg, sc, table, p), n_cand=n_cand, n_eval=n_eval,
+        lb_meets_requirement=req_ok,
+    )
 
 
 def decide(ctx, wc: WindowConformal, params: Optional[EngineParams] = None, rule: str = "R1",
@@ -219,14 +316,30 @@ def decide(ctx, wc: WindowConformal, params: Optional[EngineParams] = None, rule
     p = effective_params(params or EngineParams(), ctx.msg.priority)
     msg, sc, table = ctx.msg, ctx.sc, ctx.table
     r = search(ctx, wc, msg.eps, p)
-    log: Dict[str, Any] = dict(engine="window_conformal_v7", rule=rule, eps=msg.eps,
-                               alpha_window=r["alpha_w"], eps_delivery=r["eps_d"],
-                               window_bound_db=r["peak_db"], predicted_p=r["p_hat"],
-                               p_lb_mc=r.get("p_lb_mc"), lower_bound=r["lower_bound"],
-                               n_mc=r.get("n_mc"), cost=r["cost"], cost_breakdown=r.get("cost_breakdown"),
-                               n_candidates=r["n_cand"], n_evaluated=r["n_eval"],
-                               meets_original_requirement=r["feasible"], relaxed_eps=None,
-                               lb_meets_requirement=r.get("lb_meets_requirement"))
+
+    def _log_fields_from(res: Dict[str, Any]) -> Dict[str, Any]:
+        return dict(
+            alpha_window=res["alpha_w"],
+            eps_delivery=res["eps_d"],
+            window_bound_db=res["peak_db"],
+            predicted_p=res["p_hat"],
+            k_mc=res.get("k_mc"),
+            n_mc=res.get("n_mc"),
+            n_pos_eff=res.get("n_pos_eff"),
+            p_lb_mc=res.get("p_lb_mc"),
+            lower_bound=res["lower_bound"],
+            cost=res["cost"],
+            cost_breakdown=res.get("cost_breakdown"),
+            n_candidates=res["n_cand"],
+            n_evaluated=res["n_eval"],
+            lb_meets_requirement=res.get("lb_meets_requirement"),
+        )
+
+    log: Dict[str, Any] = dict(
+        engine="window_conformal_v7", rule=rule, eps=msg.eps,
+        meets_original_requirement=r["feasible"], relaxed_eps=None,
+        **_log_fields_from(r),
+    )
     if r["feasible"]:
         log.update(outcome="sent_normal", action=action_to_dict(r["action"], table), infeasibility=None)
         return Decision(r["action"], True, r["alpha_w"], r["lower_bound"], r["cost"], "ok", log)
@@ -238,7 +351,7 @@ def decide(ctx, wc: WindowConformal, params: Optional[EngineParams] = None, rule
     if p.classify_infeasible:
         # UNCERTAINTY_LIMITED: feasible if the window maximum is the MEDIAN one (alpha=0.5), infeasible
         # only because the safety margin demanded by eps; PHYSICALLY_INFEASIBLE: infeasible even then.
-        r_nom = search(ctx, wc, msg.eps, p, alpha_w_override=0.5)
+        r_nom = search(ctx, wc, msg.eps, p, alpha_w_override=0.5, nominal_mode=True)
         cls = "UNCERTAINTY_LIMITED" if r_nom["feasible"] else "PHYSICALLY_INFEASIBLE"
         log.update(infeasibility_class=cls, nominal_feasible=bool(r_nom["feasible"]),
                    nominal_predicted_p=r_nom["p_hat"])
@@ -246,37 +359,46 @@ def decide(ctx, wc: WindowConformal, params: Optional[EngineParams] = None, rule
     if explain:
         from .alternatives import best_alternatives
         log["alternatives"] = best_alternatives(ctx, wc, p)
-    reason = "deadline" if diag["primary_reason"] in ("DEADLINE_TOO_SHORT", "MESSAGE_TOO_LARGE") else "capacity"
+
+    primary = diag["primary_reason"]
+    if primary in ("DEADLINE_TOO_SHORT", "MESSAGE_TOO_LARGE"):
+        reason = "deadline"
+    elif primary == "INSUFFICIENT_CALIBRATION_DATA":
+        reason = "no_calibration_data"
+    else:
+        reason = "capacity"
 
     def _flag(res, outcome):
-        log.update(outcome=outcome, action=action_to_dict(res["action"], table))
+        log.update(outcome=outcome, meets_original_requirement=False,
+                   action=action_to_dict(res["action"], table), **_log_fields_from(res))
         return Decision(res["action"], False, res["alpha_w"], res["lower_bound"],
                         res["cost"] if np.isfinite(res["cost"]) else 999.0, reason, log)
 
     if rule == "R2":
         r2 = search(ctx, wc, msg.eps, p, defers=OFFSETS_S)
         if r2["feasible"]:
-            log.update(outcome="deferred", meets_original_requirement=True, predicted_p=r2["p_hat"],
-                       lower_bound=r2["lower_bound"], window_bound_db=r2["peak_db"],
-                       action=action_to_dict(r2["action"], table))
+            log.update(outcome="deferred", meets_original_requirement=True,
+                       action=action_to_dict(r2["action"], table), **_log_fields_from(r2))
             return Decision(r2["action"], True, r2["alpha_w"], r2["lower_bound"], r2["cost"], "ok_deferred", log)
         log["r2_note"] = "no deferral up to %.1f s satisfies the original requirement" % max(OFFSETS_S)
         return _flag(r, "sent_and_flagged")
     if rule == "R3":
-        eps2 = min(p.relax_factor * msg.eps, p.max_eps_relaxed)
-        r3 = search(ctx, wc, eps2, p)
-        log.update(relaxed_eps=eps2, relaxed_feasible=bool(r3["feasible"]),
-                   relaxed_predicted_p=r3["p_hat"], relaxed_lower_bound=r3["lower_bound"])
-        if r3["feasible"]:
-            log.update(outcome="sent_relaxed_original_NOT_met", meets_original_requirement=False,
-                       action=action_to_dict(r3["action"], table),
-                       warning="Requirement RELAXED from eps=%g to eps=%g; the original requirement is NOT satisfied."
-                               % (msg.eps, eps2))
-            return Decision(r3["action"], False, r3["alpha_w"], r3["lower_bound"], r3["cost"],
-                            "relaxed_feasible", log)
+        eps2 = max(msg.eps, min(p.relax_factor * msg.eps, p.max_eps_relaxed))
+        if eps2 > msg.eps:
+            r3 = search(ctx, wc, eps2, p)
+            log.update(relaxed_eps=eps2, relaxed_feasible=bool(r3["feasible"]),
+                       relaxed_predicted_p=r3["p_hat"], relaxed_lower_bound=r3["lower_bound"])
+            if r3["feasible"]:
+                log.update(outcome="sent_relaxed_original_NOT_met", meets_original_requirement=False,
+                           action=action_to_dict(r3["action"], table),
+                           warning="Requirement RELAXED from eps=%g to eps=%g; the original requirement is NOT satisfied."
+                                   % (msg.eps, eps2),
+                           **_log_fields_from(r3))
+                return Decision(r3["action"], False, r3["alpha_w"], r3["lower_bound"], r3["cost"],
+                                "relaxed_feasible", log)
         return _flag(r, "sent_and_flagged")
     if rule == "R4":
-        log.update(outcome="rejected", action=None)
+        log.update(outcome="rejected", meets_original_requirement=False, action=None, cost=0.0, cost_breakdown=None)
         return Decision(None, False, r["alpha_w"], r["lower_bound"], 0.0, "rejected", log)
     return _flag(r, "sent_and_flagged")
 

@@ -12,7 +12,7 @@ from typing import Dict, List, Optional, Tuple, Union, Any
 import numpy as np
 import hashlib
 
-from .evaluator import p_deliver_by_deadline
+from .evaluator import p_deliver_by_deadline, p_deliver_by_deadline_counts
 from .link import ModcodTable
 from .validated_selection import select_validated, horizon_steps_needed, pick_horizon
 
@@ -105,6 +105,35 @@ class Decision:
     decision_log: Optional[Dict[str, Any]] = None
 
 
+def evaluate_action_counts(a: Action,
+                           z_hat_db: float,
+                           msg_bits: float,
+                           deadline_s: float,
+                           table: ModcodTable,
+                           clear_esn0_db: float,
+                           symbol_rate: float,
+                           rtt_s: float,
+                           one_way_s: float,
+                           n_mc: int = 2000,
+                           power_cost_per_db: float = 0.03,
+                           seed: int = 0,
+                           header_bytes: int = 40) -> Tuple[int, int, float]:
+    """Evaluate exact integer delivery count, MC trial count, and overhead."""
+    K = int(np.ceil(msg_bits / FRAME_BITS))
+    parity = int(np.ceil(a.parity_frac * K))
+    esn0 = clear_esn0_db + a.power_db - z_hat_db
+    p = float(table.bler(np.array([a.modcod]), np.array([esn0]))[0])
+    frame_s = FRAME_BITS / (symbol_rate * table.eff[a.modcod])
+    k_ok, n_trials, sent = p_deliver_by_deadline_counts(
+        K, parity, p, frame_s, rtt_s, one_way_s, a.defer_s, deadline_s,
+        n_mc=n_mc, seed=seed, interleave_s=a.interleave_s, dup=a.dup
+    )
+    ref_airtime = msg_bits / (symbol_rate * table.eff.max())
+    header_factor = (1460.0 + header_bytes) / 1500.0
+    overhead = (sent * frame_s / ref_airtime) * header_factor + power_cost_per_db * a.power_db
+    return k_ok, n_trials, overhead
+
+
 def evaluate_action(a: Action,
                     z_hat_db: float,
                     msg_bits: float,
@@ -119,19 +148,12 @@ def evaluate_action(a: Action,
                     seed: int = 0,
                     header_bytes: int = 40) -> Tuple[float, float]:
     """Evaluates delivery probability and airtime overhead for a candidate action."""
-    K = int(np.ceil(msg_bits / FRAME_BITS))
-    parity = int(np.ceil(a.parity_frac * K))
-    esn0 = clear_esn0_db + a.power_db - z_hat_db
-    p = float(table.bler(np.array([a.modcod]), np.array([esn0]))[0])
-    frame_s = FRAME_BITS / (symbol_rate * table.eff[a.modcod])
-    p_ok, sent = p_deliver_by_deadline(
-        K, parity, p, frame_s, rtt_s, one_way_s, a.defer_s, deadline_s,
-        n_mc=n_mc, seed=seed, interleave_s=a.interleave_s, dup=a.dup
+    k_ok, n_trials, overhead = evaluate_action_counts(
+        a, z_hat_db, msg_bits, deadline_s, table, clear_esn0_db,
+        symbol_rate, rtt_s, one_way_s, n_mc=n_mc,
+        power_cost_per_db=power_cost_per_db, seed=seed, header_bytes=header_bytes,
     )
-    ref_airtime = msg_bits / (symbol_rate * table.eff.max())
-    header_factor = (1460.0 + header_bytes) / 1500.0
-    overhead = (sent * frame_s / ref_airtime) * header_factor + power_cost_per_db * a.power_db
-    return p_ok, overhead
+    return float(k_ok) / float(n_trials), overhead
 
 
 def choose_action(z_hat_by_alpha: Dict[float, float],
@@ -315,13 +337,12 @@ def choose_action(z_hat_by_alpha: Dict[float, float],
                 verify_seed = int.from_bytes(
                     hashlib.sha256(seed_material).digest()[:4], "big"
                 )
-                p_v, _ = evaluate_action(
+                k_success, n_trials, _ = evaluate_action_counts(
                     a_cand, z, msg_bits, deadline_s, table, clear_esn0_db,
                     symbol_rate, rtt_s, one_way_s, n_mc=n_verify,
                     seed=verify_seed, header_bytes=header_bytes
                 )
-                k_success = int(round(p_v * n_verify))
-                return k_success, n_verify
+                return k_success, n_trials
 
             # Verification is performed on the single lowest-cost candidate
             # selected using the separate selection sample. This avoids

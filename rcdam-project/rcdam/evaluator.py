@@ -13,7 +13,7 @@ import numpy as np
 from scipy.stats import binom
 
 
-def p_deliver_by_deadline(
+def p_deliver_by_deadline_counts(
     K: int,
     parity: int,
     p: float,
@@ -27,8 +27,8 @@ def p_deliver_by_deadline(
     seed: int = 0,
     dup: int = 1,
     interleave_s: float = 0.0,
-) -> Tuple[float, float]:
-    """Return (delivery probability by deadline, mean physical frames sent)."""
+) -> Tuple[int, int, float]:
+    """Return (exact integer delivery count, MC trial count, mean physical frames sent)."""
     if int(K) != K or K <= 0:
         raise ValueError("K must be a positive integer")
     if int(parity) != parity or parity < 0:
@@ -61,13 +61,13 @@ def p_deliver_by_deadline(
     # Even the minimum K-frame transmission cannot meet the deadline.
     min_span = max(K * dup * frame_s, interleave_s)
     if defer_s + min_span + one_way_s > deadline_s:
-        return 0.0, 0.0
+        return 0, n_mc, 0.0
 
     # Exact clean-channel shortcut.
     if p_eff <= 1e-12:
         if defer_s + first_round_span + one_way_s <= deadline_s:
-            return 1.0, float(first_batch * dup)
-        return 0.0, 0.0
+            return n_mc, n_mc, float(first_batch * dup)
+        return 0, n_mc, 0.0
 
     # Optimistic continuous-transmission upper bound. If even this cannot
     # deliver K frames, ARQ/RTT cannot rescue the message.
@@ -77,7 +77,7 @@ def p_deliver_by_deadline(
     if max_logical_frames >= K:
         p_upper = float(binom.sf(K - 1, max_logical_frames, 1.0 - p_eff))
         if p_upper < 1e-12:
-            return 0.0, 0.0
+            return 0, n_mc, 0.0
 
     rng = np.random.default_rng(seed)
     need = np.full(n_mc, K, dtype=np.int64)
@@ -112,5 +112,29 @@ def p_deliver_by_deadline(
         current_time = np.where(active & (need > 0), round_end + rtt_s, current_time)
         logical_to_send = np.where(need > 0, need, 0)
 
-    success_probability = float(np.mean(done_time <= deadline_s))
-    return success_probability, float(physical_sent.mean())
+    k_success = int(np.sum(done_time <= deadline_s))
+    return k_success, n_mc, float(physical_sent.mean())
+
+
+def p_deliver_by_deadline(
+    K: int,
+    parity: int,
+    p: float,
+    frame_s: float,
+    rtt_s: float,
+    one_way_s: float,
+    defer_s: float,
+    deadline_s: float,
+    n_mc: int = 2000,
+    max_rounds: int = 8,
+    seed: int = 0,
+    dup: int = 1,
+    interleave_s: float = 0.0,
+) -> Tuple[float, float]:
+    """Return (delivery probability by deadline, mean physical frames sent)."""
+    k_success, trials, mean_sent = p_deliver_by_deadline_counts(
+        K, parity, p, frame_s, rtt_s, one_way_s, defer_s, deadline_s,
+        n_mc=n_mc, max_rounds=max_rounds, seed=seed, dup=dup,
+        interleave_s=interleave_s,
+    )
+    return float(k_success) / float(trials), mean_sent

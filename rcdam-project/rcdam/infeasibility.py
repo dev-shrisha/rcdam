@@ -7,6 +7,7 @@ from .optimizer import FRAME_BITS
 REASON_TEXT = {
     "DEADLINE_TOO_SHORT": "The deadline is shorter than the minimum possible delivery time.",
     "MESSAGE_TOO_LARGE": "The message cannot be transmitted within the deadline even at the best MODCOD.",
+    "INSUFFICIENT_CALIBRATION_DATA": "Conformal calibration has insufficient samples or span coverage for the requested risk level.",
     "CHANNEL_ATTENUATION_TOO_HIGH": "The conformal window attenuation bound exceeds what any MODCOD "
                                     "can tolerate, even with the maximum available power.",
     "POWER_INSUFFICIENT": "The channel is recoverable, but the available transmit power is not enough.",
@@ -43,20 +44,24 @@ def diagnose(msg, sc, table, peak_db: float, p_max_db: float, eps: float, eps_de
         max_bits = max(0.0, (msg.deadline_s - sc.one_way_delay_s) * sc.symbol_rate_baud * eff_max)
         reasons.append(dict(code="MESSAGE_TOO_LARGE", evidence=dict(
             message_bits=msg.size_bits, max_bits_for_deadline=round(max_bits))))
+    elif not np.isfinite(peak_db):
+        reasons.append(dict(code="INSUFFICIENT_CALIBRATION_DATA", evidence=dict(
+            eps=eps, deadline_s=msg.deadline_s)))
     else:
         # most robust MODCOD that still fits one pass inside the deadline
         ok = [m for m in range(len(table.eff))
               if (K * FRAME_BITS / (sc.symbol_rate_baud * table.eff[m])) + sc.one_way_delay_s <= msg.deadline_s]
-        m_rob = min(ok, key=lambda m: table.thr[m])
-        tol_db = sc.clear_sky_esn0_db - float(table.thr[m_rob])          # attenuation tolerated at 0 dB boost
-        needed_boost = max(0.0, peak_db - tol_db)
-        if needed_boost > p_max_db:
-            code = "POWER_INSUFFICIENT" if needed_boost <= hardware_power_cap_db \
-                else "CHANNEL_ATTENUATION_TOO_HIGH"
-            reasons.append(dict(code=code, evidence=dict(
-                window_attenuation_bound_db=round(peak_db, 2), most_robust_modcod=table.names[m_rob],
-                tolerated_attenuation_db=round(tol_db, 2), power_needed_db=round(needed_boost, 2),
-                power_available_db=p_max_db)))
+        if ok:
+            m_rob = min(ok, key=lambda m: table.thr[m])
+            tol_db = sc.clear_sky_esn0_db - float(table.thr[m_rob])          # attenuation tolerated at 0 dB boost
+            needed_boost = max(0.0, peak_db - tol_db)
+            if needed_boost > p_max_db:
+                code = "POWER_INSUFFICIENT" if needed_boost <= hardware_power_cap_db \
+                    else "CHANNEL_ATTENUATION_TOO_HIGH"
+                reasons.append(dict(code=code, evidence=dict(
+                    window_attenuation_bound_db=round(peak_db, 2), most_robust_modcod=table.names[m_rob],
+                    tolerated_attenuation_db=round(tol_db, 2), power_needed_db=round(needed_boost, 2),
+                    power_available_db=p_max_db)))
 
     p_best = best["p_hat"] if best else 0.0
     reasons.append(dict(code="RELIABILITY_UNACHIEVABLE", evidence=dict(
