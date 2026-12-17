@@ -10,9 +10,10 @@ Nonconformity score   s = max_{t in [t0+offset, t0+offset+L]} A(t) - A_last_meas
   * offset = deferral time (0, 0.5, 1.0, 1.5 s): the window starts that much later.
   * L      = window length, calibrated at the UPPER edge of its length bucket (conservative).
 Strata: (fade state) x (length bucket) x (deferral offset) x (fade trend: falling/flat/rising).
-Bound : A_last + Q_{ceil((n+1)(1-alpha))/n}(scores in stratum)  (split conformal; marginal
-        coverage >= 1-alpha within each stratum under exchangeability of calibration/test windows).
-Back-off when a stratum has < min_stratum scores:  drop trend -> pool lengths -> pool all.
+Bound : A_last + s_{(k)} where k = ceil((n+1)(1-alpha))  (split conformal; returns +inf if
+        n < min_stratum, k > n, or requested span exceeds calibrated window lengths).
+Back-off when a stratum has insufficient scores:
+  drop trend -> pool longer-or-equal length buckets (b >= sb) only, never shorter windows.
 """
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
@@ -20,8 +21,8 @@ import json
 import numpy as np
 
 STATE_EDGES = (1.0, 3.0, 8.0)                  # dB -> 4 fade states
-LEN_EDGES_S = (0.5, 1.0, 2.0, 4.0)             # window-length buckets (upper edges; last = 8 s)
-LEN_UPPER_S = (0.5, 1.0, 2.0, 4.0, 8.0)
+LEN_EDGES_S = (0.5, 1.0, 2.0, 4.0, 8.0, 16.0)  # window-length buckets (upper edges; >16.0 -> bucket 6)
+LEN_UPPER_S = (0.5, 1.0, 2.0, 4.0, 8.0, 16.0)
 OFFSETS_S = (0.0, 0.5, 1.0, 1.5)               # supported deferral offsets (s)
 TREND_EDGES = (-0.02, 0.02)                    # dB/s: falling / flat / rising
 SPAN_EDGES_S = LEN_EDGES_S                     # backward-compat alias
@@ -52,14 +53,19 @@ class WindowConformal:
     min_stratum: int = 30
     scores: Dict[Key, List[float]] = field(default_factory=dict)
     supports_offsets: bool = True
+    max_span_by_bucket: Dict[int, float] = field(default_factory=dict)
     _cache: Dict = field(default_factory=dict, repr=False)
 
     # ---- calibration -------------------------------------------------------
     def add(self, last_meas_db: float, window_max_db: float, span_s: float,
             offset_s: float = 0.0, slope_db_per_s: Optional[float] = None) -> None:
-        key = (fade_state(last_meas_db), span_bucket(span_s), offset_bucket(offset_s),
+        sb = span_bucket(span_s)
+        key = (fade_state(last_meas_db), sb, offset_bucket(offset_s),
                trend_bucket(slope_db_per_s))
         self.scores.setdefault(key, []).append(float(window_max_db - last_meas_db))
+        prev = self.max_span_by_bucket.get(sb, 0.0)
+        if span_s > prev:
+            self.max_span_by_bucket[sb] = float(span_s)
         self._cache.clear()
 
     def fit_from_trace(self, att: np.ndarray, dt_s: float, delay_steps: int,
@@ -89,38 +95,72 @@ class WindowConformal:
                 out += v
             elif level == 1 and b == sb:
                 out += v
-            elif level == 2:
+            elif level == 2 and b >= sb:
+                # Never pool shorter-window scores (b < sb) into longer-window strata.
                 out += v
         self._cache[ck] = out
         return out
 
+    def _has_valid_span_calibration(self, span_s: float, sb: int) -> bool:
+        """Return True only if calibration covers windows of length >= span_s."""
+        if sb < len(LEN_UPPER_S):
+            if any(b >= sb and len(v) > 0 for (_, b, _, _), v in self.scores.items()):
+                # Within standard buckets 0..4, bucket b was calibrated at LEN_UPPER_S[b] >= span_s
+                return True
+            return False
+        # Beyond LEN_UPPER_S[-1]: require explicit longer-window calibration covering span_s
+        for b, max_cal_s in self.max_span_by_bucket.items():
+            if b >= sb and max_cal_s + 1e-9 >= span_s:
+                return True
+        return False
+
     def quantile(self, state: int, bucket: int, alpha: float, offset_b: int = 0,
-                 trend_b: int = 1) -> float:
+                 trend_b: Optional[int] = 1) -> float:
+        if not np.isfinite(alpha) or alpha <= 0.0:
+            return float("inf")
+        if alpha >= 1.0:
+            alpha = 1.0 - 1e-12
         s: List[float] = []
-        for lvl in (0, 1, 2):
+        valid = False
+        # When trend is unknown (trend_b is None), start at level 1 (pool across all trends)
+        # rather than assuming the flat-trend stratum.
+        levels = (1, 2) if trend_b is None else (0, 1, 2)
+        for lvl in levels:
             s = self._pool(state, bucket, offset_b, trend_b, lvl)
-            if len(s) >= self.min_stratum:
-                break
-        if len(s) < self.min_stratum:                       # last resort: same offset, any state
-            s = [x for (st, b, o, t), v in self.scores.items() if o == offset_b for x in v]
-        if not s:
-            return 3.0
+            n = len(s)
+            if n >= self.min_stratum:
+                k = int(np.ceil((n + 1) * (1.0 - alpha)))
+                if 1 <= k <= n:
+                    valid = True
+                    break
+        if not valid:
+            return float("inf")
         n = len(s)
-        level = min(1.0, np.ceil((n + 1) * (1.0 - alpha)) / n)
-        return float(np.quantile(s, level, method="higher"))
+        k = int(np.ceil((n + 1) * (1.0 - alpha)))
+        if k > n or k < 1:
+            return float("inf")
+        return float(np.sort(np.asarray(s, dtype=float))[k - 1])
 
     def bound(self, last_meas_db: float, span_s: float, alpha: float,
               offset_s: float = 0.0, slope_db_per_s: Optional[float] = None) -> float:
         ob = offset_bucket(offset_s) if self.supports_offsets else 0
-        q = self.quantile(fade_state(last_meas_db), span_bucket(span_s), alpha, ob,
-                          trend_bucket(slope_db_per_s))
+        sb = span_bucket(span_s)
+        if not self._has_valid_span_calibration(span_s, sb):
+            return float("inf")
+        tb = None if slope_db_per_s is None else trend_bucket(slope_db_per_s)
+        q = self.quantile(fade_state(last_meas_db), sb, alpha, ob, tb)
+        if not np.isfinite(q):
+            return float("inf")
         return max(0.0, last_meas_db + q)
 
     # ---- persistence -------------------------------------------------------
     def save(self, path: str) -> None:
         with open(path, "w") as f:
-            json.dump({"format": 2, "scores": {",".join(map(str, k)): v
-                                               for k, v in self.scores.items()}}, f)
+            json.dump({
+                "format": 2,
+                "max_span_by_bucket": {str(k): v for k, v in self.max_span_by_bucket.items()},
+                "scores": {",".join(map(str, k)): v for k, v in self.scores.items()},
+            }, f)
 
     @classmethod
     def load(cls, path: str) -> "WindowConformal":
@@ -129,10 +169,20 @@ class WindowConformal:
             raw = json.load(f)
         if isinstance(raw, dict) and raw.get("format") == 2:
             for k, v in raw["scores"].items():
-                wc.scores[tuple(int(x) for x in k.split(","))] = v
+                key = tuple(int(x) for x in k.split(","))
+                wc.scores[key] = v
+            if "max_span_by_bucket" in raw:
+                wc.max_span_by_bucket = {int(k): float(v) for k, v in raw["max_span_by_bucket"].items()}
+            else:
+                for (_, sb, _, _) in wc.scores:
+                    if 0 <= sb < len(LEN_UPPER_S):
+                        wc.max_span_by_bucket[sb] = LEN_UPPER_S[sb]
         else:                                              # legacy 2-tuple file (no offsets/trend)
             wc.supports_offsets = False
             for k, v in raw.items():
                 a, b = k.split(",")
-                wc.scores[(int(a), int(b), 0, 1)] = v
+                sb = int(b)
+                wc.scores[(int(a), sb, 0, 1)] = v
+                if 0 <= sb < len(LEN_UPPER_S):
+                    wc.max_span_by_bucket[sb] = LEN_UPPER_S[sb]
         return wc

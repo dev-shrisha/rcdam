@@ -10,7 +10,7 @@ Seeds: WC calibration 201+, test 301+ (disjoint from the repo's training/calibra
 NOTE (channel=itu): V3-V6 use the repo's forecaster/calibration trained on the *events* channel;
 retrain them on ITU traces for a like-for-like comparison. V7 re-calibrates automatically.
 """
-import argparse, os, sys
+import argparse, json, os, subprocess, sys, time
 import multiprocessing as mp
 from dataclasses import replace
 from multiprocessing import Pool
@@ -19,11 +19,12 @@ import numpy as np, pandas as pd
 from rcdam.config import preset_harsh, preset_base, preset_itu_site
 from rcdam.link import ModcodTable
 from rcdam.attenuation import generate_attenuation_db
-from rcdam.calibration import load_calibration_json
+from rcdam.calibration import load_calibration_json, fit_stratified_corrections, save_calibration_json
+from rcdam.windows import build_windows
 from rcdam.forecaster_baseline import EmpiricalQuantileForecaster
 from rcdam.optimizer import Message
 from rcdam.groundtruth import simulate_true_delivery
-from rcdam.window_conformal import WindowConformal
+from rcdam.window_conformal import WindowConformal, span_bucket, LEN_UPPER_S
 from rcdam.engine import EngineParams, policy_v7_engine
 from rcdam.reliability import reliability_report, infeasibility_report, reliability_curve
 from rcdam.stats_utils import mcnemar_exact, cluster_bootstrap_diff
@@ -48,11 +49,12 @@ def _scenario():
     return {"harsh": preset_harsh, "base": preset_base, "itu": preset_itu_site}[A.channel](**kw)
 
 
-def _wc():
+def _wc(force: bool = False):
     path = os.path.join(OUT, f"window_conformal_{A.channel}.json")
-    if os.path.exists(path):
+    max_u = LEN_UPPER_S[-1]
+    if os.path.exists(path) and not force:
         wc = WindowConformal.load(path)
-        if wc.supports_offsets:
+        if wc.supports_offsets and wc._has_valid_span_calibration(max_u, span_bucket(max_u)):
             return wc
     wc = WindowConformal(); sc0 = _scenario()
     for s in range(201, 201 + A.wc_cal_seeds):
@@ -62,17 +64,52 @@ def _wc():
     return wc
 
 
-def _globals():
+def _legacy_cal_and_fc(force: bool = False):
+    if A.cal_mode == "repo":
+        cal_path = os.path.join(OUT, "calibration.json")
+        fc_path = os.path.join(OUT, "forecaster_baseline.json")
+        return load_calibration_json(cal_path)[1], EmpiricalQuantileForecaster.load(fc_path), cal_path, fc_path
+    # Matched-channel calibration for V3-V6 on disjoint seeds (train=191..196, cal=201..206)
+    cal_path = os.path.join(OUT, f"calibration_matched_{A.channel}.json")
+    fc_path = os.path.join(OUT, f"forecaster_matched_{A.channel}.json")
+    if os.path.exists(cal_path) and os.path.exists(fc_path) and not force:
+        return load_calibration_json(cal_path)[1], EmpiricalQuantileForecaster.load(fc_path), cal_path, fc_path
+    horizons = [10, 20, 30, 50, 100, 200, 300, 600]
+    taus = (0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.99, 0.995, 0.999)
+    sc0 = _scenario()
+    train_seeds = list(range(191, 197))
+    cal_seeds = list(range(201, 201 + A.wc_cal_seeds))
+    tr_parts = [build_windows(generate_attenuation_db(replace(sc0, seed=s, duration_h=max(A.hours, 12.0))),
+                              sc0.dt_s, horizons, stride_steps=150) for s in train_seeds]
+    cal_parts = [build_windows(generate_attenuation_db(replace(sc0, seed=s, duration_h=max(A.hours, 12.0))),
+                               sc0.dt_s, horizons, stride_steps=300) for s in cal_seeds]
+    tr = {k: np.concatenate([d[k] for d in tr_parts]) for k in tr_parts[0]}
+    cal_d = {k: np.concatenate([d[k] for d in cal_parts]) for k in cal_parts[0]}
+    fc = EmpiricalQuantileForecaster(taus=taus).fit(tr["cur"], tr["Z"])
+    corr_mat = {}
+    for k, H in enumerate(horizons):
+        corr_mat[H] = {}
+        for tau in taus:
+            q_cal = fc.predict(cal_d["cur"], k, tau)
+            corr = fit_stratified_corrections(cal_d["cur"], cal_d["Z"][:, k], q_cal, tau, min_n=100)
+            if not any(np.isinf(v) for v in corr.values()):
+                corr_mat[H][tau] = corr
+    save_calibration_json(cal_path, {"channel": A.channel, "train_seeds": train_seeds, "cal_seeds": cal_seeds}, corr_mat)
+    fc.save(fc_path)
+    return corr_mat, fc, cal_path, fc_path
+
+
+def _globals(force_build: bool = False):
     if not _G:
-        _G.update(table=ModcodTable(), sc0=_scenario(), wc=_wc(),
-                  cal=load_calibration_json(os.path.join(OUT, "calibration.json"))[1],
-                  fc=EmpiricalQuantileForecaster.load(os.path.join(OUT, "forecaster_baseline.json")),
+        cal, fc, cal_path, fc_path = _legacy_cal_and_fc(force=force_build)
+        _G.update(table=ModcodTable(), sc0=_scenario(), wc=_wc(force=force_build),
+                  cal=cal, fc=fc, cal_path=cal_path, fc_path=fc_path,
                   params=EngineParams(burst_s=A.burst_s, alpha_split=A.alpha_split))
     return _G
 
 
 def _run_seed(seed):
-    tag = (f"{A.channel}_h{A.hours:g}_i{A.interval:g}_m{A.min_att_db:g}_n{A.n_rep}"
+    tag = (f"{A.channel}_{A.cal_mode}_h{A.hours:g}_i{A.interval:g}_m{A.min_att_db:g}_n{A.n_rep}"
            f"_b{A.burst_s:g}_a{A.alpha_split:g}_r{A.rules.replace(',', '')}")
     path = os.path.join(OUT, f"full_eval_{tag}_seed{seed}.csv")      # cache key includes ALL settings
     if os.path.exists(path) and not A.force:
@@ -143,14 +180,17 @@ def main():
     ap.add_argument("--alpha-split", type=float, default=0.5)
     ap.add_argument("--wc-cal-seeds", type=int, default=6)
     ap.add_argument("--wc-cal-hours", type=float, default=4.0)
+    ap.add_argument("--cal-mode", choices=["repo", "matched"], default="repo",
+                    help="Calibration provenance for V3-V6: 'repo' (step2_scenario) or 'matched' (target channel)")
     ap.add_argument("--force", action="store_true")
     A = ap.parse_args()
     mp.set_start_method("spawn", force=True)
-    _globals()                                   # build/cache window-conformal scores once
-    seeds = range(301, 301 + A.seeds)
+    g_info = _globals(force_build=A.force)                  # build/cache window-conformal scores once in parent
+    seeds = list(range(301, 301 + A.seeds))
     with Pool(A.workers, initializer=_init, initargs=(A,)) as p:
         rows = [r for part in p.map(_run_seed, seeds) for r in part]
-    df = pd.DataFrame(rows); tag = A.channel
+    df = pd.DataFrame(rows)
+    tag = A.channel if A.cal_mode == "repo" else f"{A.channel}_matched"
     df.to_csv(os.path.join(OUT, f"full_eval_{tag}.csv"), index=False)
 
     summ = []
@@ -176,10 +216,36 @@ def main():
             continue
         b = df[(df.variant == base) & df.oracle_feasible].set_index(["seed", "msg"]).reindex(v7.index)
         x = int(((~v7.delivered) & b.delivered).sum()); y = int((v7.delivered & ~b.delivered).sum())
-        od = cluster_bootstrap_diff(v7.overhead.values, b.overhead.values, v7.index.get_level_values(0).values)
+        clusters = v7.index.get_level_values(0).values
+        od = cluster_bootstrap_diff(v7.overhead.values, b.overhead.values, clusters) if len(np.unique(clusters)) >= 2 else (float((v7.overhead - b.overhead).mean()), np.nan, np.nan)
         st.append(dict(baseline=base, v7_only_misses=x, baseline_only_misses=y,
                        mcnemar_p=mcnemar_exact(x, y), overhead_diff_v7_minus_base=str(od)))
     pd.DataFrame(st).to_csv(os.path.join(OUT, f"full_paired_tests_{tag}.csv"), index=False)
+    try:
+        git_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    except Exception:
+        git_commit = "unknown"
+    manifest = dict(
+        timestamp=time.strftime("%Y-%m-%d %H:%M:%S"),
+        git_commit=git_commit,
+        channel=A.channel,
+        cal_mode=A.cal_mode,
+        v3_v6_calibration_file=g_info["cal_path"],
+        v3_v6_forecaster_file=g_info["fc_path"],
+        v7_wc_file=os.path.join(OUT, f"window_conformal_{A.channel}.json"),
+        n_seeds=A.seeds,
+        seeds=seeds,
+        hours_per_seed=A.hours,
+        interval_s=A.interval,
+        min_att_db=A.min_att_db,
+        n_rep=A.n_rep,
+        burst_s=A.burst_s,
+        alpha_split=A.alpha_split,
+        rules=A.rules,
+        n_rows=len(df),
+    )
+    with open(os.path.join(OUT, f"full_manifest_{tag}.json"), "w") as mf:
+        json.dump(manifest, mf, indent=2)
     pd.set_option("display.width", 250); pd.set_option("display.max_columns", 30)
     print("\n== SUMMARY =="); print(s.round(4).to_string(index=False))
     print("\n== RELIABILITY (4 quantities + false-feasible) =="); print(r.round(4).to_string(index=False))

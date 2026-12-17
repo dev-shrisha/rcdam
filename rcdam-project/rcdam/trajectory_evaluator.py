@@ -20,12 +20,17 @@ def _p_loss(table, modcod, esn0):
     return float(table.bler([modcod], [esn0], use_curves=True)[0])
 
 
-def p_deliver_profile_detail(action, msg_bits, deadline_s, table, clear_esn0_db,
+def p_deliver_profile_counts(action, msg_bits, deadline_s, table, clear_esn0_db,
                              symbol_rate, rtt_s, one_way_s,
                              base_db, peak_db, burst_s,
                              n_pos=4, n_mc=400, max_rounds=8, seed=0,
-                             burst_lo_s=0.0) -> Tuple[float, int]:
-    """Return (worst-case delivery probability over burst positions, MC trials per position)."""
+                             burst_lo_s=0.0) -> Tuple[int, int, int]:
+    """Return (worst-case exact success count, MC trials per position, effective burst positions).
+
+    Burst placement spans [lo, hi] where lo = max(0, burst_lo_s) and
+    hi = max(lo, deadline_s - one_way_s - burst_s) so bursts stay inside the
+    on-time transmission window. When hi <= lo, only 1 distinct burst position exists.
+    """
     K = int(np.ceil(msg_bits / FRAME_BITS))
     parity = int(np.ceil(action.parity_frac * K))
     frame_s = FRAME_BITS / (symbol_rate * table.eff[action.modcod])
@@ -37,8 +42,13 @@ def p_deliver_profile_detail(action, msg_bits, deadline_s, table, clear_esn0_db,
     p_burst = _p_loss(table, action.modcod, clear_esn0_db + action.power_db - peak_db)
 
     lo = max(0.0, float(burst_lo_s))
-    starts = np.linspace(lo, max(deadline_s - burst_s, lo), n_pos)
-    worst = 1.0
+    hi = max(lo, float(deadline_s) - float(one_way_s) - float(burst_s))
+    if hi <= lo + 1e-12 or int(n_pos) <= 1:
+        starts = np.array([lo], dtype=float)
+    else:
+        starts = np.linspace(lo, hi, int(n_pos))
+    n_pos_eff = len(starts)
+    worst_k = int(n_mc)
     for t_on in starts:
         t_off = t_on + burst_s
         need = np.full(n_mc, K, dtype=np.int64)
@@ -69,8 +79,25 @@ def p_deliver_profile_detail(action, msg_bits, deadline_s, table, clear_esn0_db,
             success |= fin & ((t_cur + dur + one_way_s) <= deadline_s)
             alive &= ~fin
             t_cur = np.where(alive, t_cur + dur + rtt_s, t_cur)
-        worst = min(worst, float(success.mean()))
-    return worst, n_mc
+        k_pos = int(success.sum())
+        if k_pos < worst_k:
+            worst_k = k_pos
+    return worst_k, int(n_mc), int(n_pos_eff)
+
+
+def p_deliver_profile_detail(action, msg_bits, deadline_s, table, clear_esn0_db,
+                             symbol_rate, rtt_s, one_way_s,
+                             base_db, peak_db, burst_s,
+                             n_pos=4, n_mc=400, max_rounds=8, seed=0,
+                             burst_lo_s=0.0) -> Tuple[float, int]:
+    """Return (worst-case delivery probability over burst positions, MC trials per position)."""
+    worst_k, n_trials, _ = p_deliver_profile_counts(
+        action, msg_bits, deadline_s, table, clear_esn0_db,
+        symbol_rate, rtt_s, one_way_s, base_db, peak_db, burst_s,
+        n_pos=n_pos, n_mc=n_mc, max_rounds=max_rounds, seed=seed,
+        burst_lo_s=burst_lo_s,
+    )
+    return float(worst_k) / float(n_trials), n_trials
 
 
 def p_deliver_profile(action, msg_bits, deadline_s, table, clear_esn0_db,

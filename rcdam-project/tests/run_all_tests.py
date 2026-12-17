@@ -160,6 +160,41 @@ def run_all():
     except ImportError as e:
         print(f"[SKIP] API tests (pip install fastapi httpx): {e}\n")
 
+    print("--- [V7 Engine, Advancements & Verification Tests] ---")
+    from tests.test_engine_v7 import (
+        test_window_conformal_coverage_on_heldout_trace, test_clear_sky_feasible_and_cheap,
+        test_infeasible_has_structured_explanation, test_deadline_and_size_reasons,
+        test_r3_never_claims_original_requirement_met, test_r4_rejects_without_action,
+        test_reliability_report_false_feasible,
+    )
+    from tests.test_v7_verification import (
+        test_trajectory_evaluator_matches_groundtruth_sustained_fade,
+        test_trajectory_evaluator_conservative_on_delayed_fade_within_burst_s,
+        test_burst_duration_assumption_boundary,
+        test_window_conformal_strict_insufficient_samples_and_no_shorter_pooling,
+        test_point_estimate_passes_but_confidence_bound_fails,
+        test_critical_can_certify_with_bonferroni_and_distinct_priority_budgets,
+        test_duplication_affects_airtime_and_rescues_feasible_message,
+        test_deferral_changes_prediction_window_and_r2_updates_log,
+        test_infeasibility_classification_reaches_uncertainty_limited,
+        test_infeasible_fallback_does_not_get_stuck_on_dup2,
+    )
+    test_window_conformal_coverage_on_heldout_trace(); test_clear_sky_feasible_and_cheap()
+    test_infeasible_has_structured_explanation(); test_deadline_and_size_reasons()
+    test_r3_never_claims_original_requirement_met(); test_r4_rejects_without_action()
+    test_reliability_report_false_feasible()
+    test_trajectory_evaluator_matches_groundtruth_sustained_fade()
+    test_trajectory_evaluator_conservative_on_delayed_fade_within_burst_s()
+    test_burst_duration_assumption_boundary()
+    test_window_conformal_strict_insufficient_samples_and_no_shorter_pooling()
+    test_point_estimate_passes_but_confidence_bound_fails()
+    test_critical_can_certify_with_bonferroni_and_distinct_priority_budgets()
+    test_duplication_affects_airtime_and_rescues_feasible_message()
+    test_deferral_changes_prediction_window_and_r2_updates_log()
+    test_infeasibility_classification_reaches_uncertainty_limited()
+    test_infeasible_fallback_does_not_get_stuck_on_dup2()
+    print("-> V7 Engine & Verification Tests Passed.\n")
+
     print("==================================================")
     print("   ALL RC-DAM TESTS PASSED WITH 100% SUCCESS!     ")
     print("==================================================")

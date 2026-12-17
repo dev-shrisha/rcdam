@@ -21,7 +21,7 @@ EPS_LADDER = (1e-3, 1e-2, 0.05, 0.1, 0.2, 0.3, 0.5)
 POWER_LADDER = (3.0, 4.0, 6.0, 8.0, 10.0)
 DEADLINE_FACTORS = (1.25, 1.5, 2.0, 3.0, 4.0)
 SIZE_FRACTIONS = (0.75, 0.5, 0.35, 0.25, 0.15, 0.1)
-MAX_DEADLINE_S = 8.0                     # window calibration range
+MAX_DEADLINE_S = 16.0                    # window calibration range
 
 
 def _ctx_with(ctx, **msg_kw):

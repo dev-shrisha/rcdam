@@ -57,6 +57,16 @@ def health_check():
     )
 
 
+def _json_safe(obj):
+    if isinstance(obj, float) and not np.isfinite(obj):
+        return None
+    if isinstance(obj, dict):
+        return {k: _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    return obj
+
+
 @app.post("/api/v1/decide", response_model=DecisionResponse, tags=["Optimization"])
 def decide_action(req: DecisionRequest):
     """Computes the optimal MODCOD, power, parity, deferral, and interleaving for a message arrival."""
@@ -124,6 +134,9 @@ def decide_action(req: DecisionRequest):
         "req": req.model_dump(),
     })
 
+    wb = log.get("window_bound_db")
+    wb_json = float(wb) if wb is not None and np.isfinite(wb) else None
+    safe_log = _json_safe(dec.decision_log)
     return DecisionResponse(
         decision_id=d_id,
         feasible=dec.feasible,
@@ -132,18 +145,18 @@ def decide_action(req: DecisionRequest):
         overhead=float(dec.overhead) if np.isfinite(dec.overhead) else 999.0,
         reason=dec.reason,
         infeasibility_rule=req.infeasibility_rule,
-        decision_log=dec.decision_log,
+        decision_log=safe_log,
         engine=req.engine,
         requested_eps=req.eps,
         predicted_p=log.get("predicted_p"),
         calibrated_lower_bound=float(dec.p_lower_bound),
-        window_bound_db=log.get("window_bound_db"),
+        window_bound_db=wb_json,
         meets_original_requirement=log.get("meets_original_requirement", dec.feasible),
         relaxed_eps=log.get("relaxed_eps"),
         warning=log.get("warning"),
-        infeasibility=log.get("infeasibility"),
+        infeasibility=_json_safe(log.get("infeasibility")),
         infeasibility_class=log.get("infeasibility_class"),
-        alternatives=log.get("alternatives"),
+        alternatives=_json_safe(log.get("alternatives")),
     )
 
 

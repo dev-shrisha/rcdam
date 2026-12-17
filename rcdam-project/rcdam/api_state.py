@@ -11,7 +11,7 @@ from .link import ModcodTable
 from .forecaster_baseline import EmpiricalQuantileForecaster
 from .calibration import load_calibration_json, fade_state
 from .variants import HORIZONS, ALPHAS
-from .window_conformal import WindowConformal
+from .window_conformal import WindowConformal, span_bucket, LEN_UPPER_S
 from .engine import EngineParams, load_priority_params
 from .reliability import cp_lower
 
@@ -73,7 +73,8 @@ class ApiState:
         path = os.path.join(out_dir, "window_conformal_api.json")
         if os.path.exists(path):
             wc = WindowConformal.load(path)
-            if wc.supports_offsets:
+            max_u = LEN_UPPER_S[-1]
+            if wc.supports_offsets and wc._has_valid_span_calibration(max_u, span_bucket(max_u)):
                 return wc
         wc = WindowConformal()
         for s in range(201, 204):                      # seeds disjoint from training/test seeds
